@@ -125,18 +125,7 @@ app.get('/health', async (_req, res) => {
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
 
-// Ferme les connexions mortes (réseau mobile coupé sans fermeture propre)
-setInterval(() => {
-  for (const ws of wss.clients) {
-    if (ws.isAlive === false) { ws.terminate(); continue; }
-    ws.isAlive = false;
-    ws.ping();
-  }
-}, 30000);
-
 wss.on('connection', (ws, req) => {
-  ws.isAlive = true;
-  ws.on('pong', () => { ws.isAlive = true; });
   const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
   console.log(`[WS] connect ${clientIp}`);
 
@@ -160,13 +149,11 @@ wss.on('connection', (ws, req) => {
             return send(ws, { type: 'error', message: 'Paramètres register invalides' });
           }
 
-          // Reconnexion : seul le même hôte (même mot de passe) peut remplacer
-          const old = clients.get(sessionId);
-          if (old && old.ws !== ws) {
-            if (old.role !== 'host' || old.passwordHash !== passwordHash) {
-              return send(ws, { type: 'error', message: 'ID déjà utilisé' });
-            }
-            old.ws.close();
+          // Remplacer l'ancienne connexion si reconnexion
+          if (clients.has(sessionId)) {
+            const old = clients.get(sessionId);
+            try { old.ws.close(); } catch (_) {}
+            clients.delete(sessionId);
           }
 
           currentSessionId = sessionId;
@@ -207,11 +194,6 @@ wss.on('connection', (ws, req) => {
             return send(ws, { type: 'error', message: 'Mot de passe incorrect' });
           }
 
-          const existing = clients.get(from);
-          if (existing && existing.ws !== ws) {
-            return send(ws, { type: 'error', message: 'ID client déjà utilisé' });
-          }
-
           currentSessionId = from;
           clients.set(from, {
             ws,
@@ -219,7 +201,6 @@ wss.on('connection', (ws, req) => {
             role: 'client',
             connectedAt: Date.now(),
             remoteSessionId: targetId,
-            passwordHash,
           });
 
           // Le host affichera le dialogue de consentement
@@ -239,31 +220,17 @@ wss.on('connection', (ws, req) => {
         case 'ice': {
           const targetId = msg.to;
           if (!targetId) return;
-          // Relais uniquement entre un hôte et un client authentifié par 'connect'
-          const peers = pairedPeers(ws, currentSessionId, targetId);
-          if (!peers) return send(ws, { type: 'error', message: 'Non autorisé' });
-          const { sender, target } = peers;
-          const relay = { ...msg, from: currentSessionId };
-          delete relay.passwordHash;
-          if (sender.role === 'client') relay.passwordHash = sender.passwordHash;
-          send(target.ws, relay);
-          break;
-        }
-
-        case 'accept': {
-          // L'hôte a accepté : le client peut envoyer son offre
-          const peers = pairedPeers(ws, currentSessionId, msg.to);
-          if (peers && peers.sender.role === 'host') {
-            send(peers.target.ws, { type: 'accepted', from: currentSessionId });
+          const target = clients.get(targetId);
+          if (target) {
+            send(target.ws, { ...msg, from: currentSessionId || msg.from });
           }
           break;
         }
 
         case 'reject': {
           const targetId = msg.to;
-          const peers = pairedPeers(ws, currentSessionId, targetId);
-          if (peers) {
-            send(peers.target.ws, {
+          if (targetId && clients.has(targetId)) {
+            send(clients.get(targetId).ws, {
               type: 'reject',
               reason: msg.reason || 'Refusé',
               from: currentSessionId,
@@ -274,7 +241,7 @@ wss.on('connection', (ws, req) => {
         }
 
         case 'disconnect': {
-          if (currentSessionId) await cleanupClient(currentSessionId, ws);
+          if (currentSessionId) await cleanupClient(currentSessionId);
           break;
         }
 
@@ -293,27 +260,16 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('close', async () => {
-    if (currentSessionId) await cleanupClient(currentSessionId, ws);
+    if (currentSessionId) await cleanupClient(currentSessionId);
     console.log(`[WS] close ${currentSessionId || 'unknown'}`);
   });
 
   ws.on('error', (err) => console.error('[WS] error', err.message));
 });
 
-function pairedPeers(ws, fromId, toId) {
-  const sender = clients.get(fromId);
-  const target = clients.get(toId);
-  if (!sender || !target || sender.ws !== ws) return null;
-  const paired =
-    (sender.role === 'client' && target.role === 'host' && sender.remoteSessionId === toId) ||
-    (sender.role === 'host' && target.role === 'client' && target.remoteSessionId === fromId);
-  return paired ? { sender, target } : null;
-}
-
-async function cleanupClient(sessionId, ws) {
+async function cleanupClient(sessionId) {
   const client = clients.get(sessionId);
-  // Une ancienne connexion qui se ferme ne doit pas effacer la nouvelle
-  if (!client || client.ws !== ws) return;
+  if (!client) return;
 
   clients.delete(sessionId);
   await deleteSessionFromRedis(sessionId);
