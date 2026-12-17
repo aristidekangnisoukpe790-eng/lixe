@@ -18,4 +18,8 @@ services:
         sync: false
       - key: ALLOWED_ORIGINS
         value: "*"
+      - key: TURN_USER
+        sync: false
+      - key: TURN_PASSWORD
+        sync: false
     healthCheckPath: /health
