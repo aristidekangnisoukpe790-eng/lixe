@@ -121,6 +121,24 @@ app.get('/health', async (_req, res) => {
   });
 });
 
+// Relais TURN : identifiants lus dans les variables d'environnement Render
+app.get('/ice', (_req, res) => {
+  const { TURN_USER, TURN_PASSWORD } = process.env;
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    iceServers: TURN_USER && TURN_PASSWORD ? [{
+      urls: [
+        'turn:global.relay.metered.ca:80',
+        'turn:global.relay.metered.ca:80?transport=tcp',
+        'turn:global.relay.metered.ca:443',
+        'turns:global.relay.metered.ca:443?transport=tcp',
+      ],
+      username: TURN_USER,
+      credential: TURN_PASSWORD,
+    }] : [],
+  });
+});
+
 // ========== WebSocket ==========
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
