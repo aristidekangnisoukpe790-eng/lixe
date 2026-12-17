@@ -360,6 +360,7 @@ async function start() {
       console.log('✓ Redis connecté');
     } catch (e) {
       console.warn('⚠ Redis indisponible – mode mémoire seule:', e.message);
+      redis.disconnect(); // arrête les tentatives de reconnexion
       redis = null;
     }
   } else {
