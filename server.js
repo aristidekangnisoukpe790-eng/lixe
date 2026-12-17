@@ -11,6 +11,9 @@ const REDIS_URL = process.env.REDIS_URL || '';
 const SUPABASE_URL = process.env.SUPABASE_URL || '';
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '*').split(',');
+const TURN_USER = process.env.TURN_USER || '';
+const TURN_PASSWORD = process.env.TURN_PASSWORD || '';
+
 
 // ========== Redis (optionnel) ==========
 let redis = null;
@@ -105,6 +108,28 @@ app.get('/', (_req, res) => {
   });
 });
 
+app.get('/ice-config', (req, res) => {
+  const iceServers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ];
+  if (TURN_USER && TURN_PASSWORD) {
+    iceServers.push({
+      urls: [
+        'turn:a.relay.metered.ca:80',
+        'turn:a.relay.metered.ca:80?transport=tcp',
+        'turn:a.relay.metered.ca:443',
+        'turn:a.relay.metered.ca:443?transport=tcp',
+        'turns:a.relay.metered.ca:443',
+        'turns:a.relay.metered.ca:443?transport=tcp',
+      ],
+      username: TURN_USER,
+      credential: TURN_PASSWORD,
+    });
+  }
+  res.json({ iceServers });
+});
+
 app.get('/health', async (_req, res) => {
   let redisOk = true;
   if (redis) {
@@ -118,24 +143,6 @@ app.get('/health', async (_req, res) => {
     status: redisOk ? 'healthy' : 'degraded',
     redis: redis ? (redisOk ? 'ok' : 'error') : 'disabled',
     supabase: supabase ? 'configured' : 'disabled',
-  });
-});
-
-// Relais TURN : identifiants lus dans les variables d'environnement Render
-app.get('/ice', (_req, res) => {
-  const { TURN_USER, TURN_PASSWORD } = process.env;
-  res.set('Cache-Control', 'no-store');
-  res.json({
-    iceServers: TURN_USER && TURN_PASSWORD ? [{
-      urls: [
-        'turn:global.relay.metered.ca:80',
-        'turn:global.relay.metered.ca:80?transport=tcp',
-        'turn:global.relay.metered.ca:443',
-        'turns:global.relay.metered.ca:443?transport=tcp',
-      ],
-      username: TURN_USER,
-      credential: TURN_PASSWORD,
-    }] : [],
   });
 });
 
