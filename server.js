@@ -234,7 +234,9 @@ wss.on('connection', (ws, req) => {
 
           const existing = clients.get(from);
           if (existing && existing.ws !== ws) {
-            return send(ws, { type: 'error', message: 'ID client déjà utilisé' });
+            // Reconnexion automatique : l'ancienne liaison (souvent déjà morte) est remplacée
+            try { existing.ws.terminate(); } catch (_) {}
+            clients.delete(from);
           }
 
           currentSessionId = from;
