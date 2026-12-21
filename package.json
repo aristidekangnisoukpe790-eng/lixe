@@ -1,7 +1,7 @@
 {
   "name": "lixe-signaling-server",
   "version": "1.1.0",
-  "description": "Lixe - Serveur de signalisation WebRTC (AnyDesk-like) avec Redis + Supabase",
+  "description": "Lixe - Serveur de signalisation WebRTC avec Redis + Supabase",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
