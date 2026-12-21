@@ -217,7 +217,7 @@ wss.on('connection', (ws, req) => {
         }
 
         case 'connect': {
-          const { sessionId: targetId, passwordHash, from } = msg;
+          const { sessionId: targetId, passwordHash, from, device } = msg;
           if (!targetId || !passwordHash || !from) {
             return send(ws, { type: 'error', message: 'Paramètres connect invalides' });
           }
@@ -255,6 +255,7 @@ wss.on('connection', (ws, req) => {
             from,
             sessionId: targetId,
             passwordHash,
+            device: typeof device === 'string' ? device.slice(0, 64) : undefined,
           });
 
           send(ws, { type: 'connecting', to: targetId });
