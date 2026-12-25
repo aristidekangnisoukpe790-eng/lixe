@@ -102,7 +102,7 @@ app.get('/', (_req, res) => {
     features: {
       redis: !!redis,
       supabase: !!supabase,
-      turn: 'client-side (openrelay + metered)',
+      turn: !!(TURN_USER && TURN_PASSWORD) ? 'server-config (/ice-config)' : 'not configured',
     },
     time: new Date().toISOString(),
   });
@@ -112,21 +112,26 @@ app.get('/ice-config', (req, res) => {
   const iceServers = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ];
   if (TURN_USER && TURN_PASSWORD) {
-    iceServers.push({
-      urls: [
-        'turn:a.relay.metered.ca:80',
-        'turn:a.relay.metered.ca:80?transport=tcp',
-        'turn:a.relay.metered.ca:443',
-        'turn:a.relay.metered.ca:443?transport=tcp',
-        'turns:a.relay.metered.ca:443',
-        'turns:a.relay.metered.ca:443?transport=tcp',
-      ],
-      username: TURN_USER,
-      credential: TURN_PASSWORD,
-    });
+    for (const host of ['a.relay.metered.ca', 'standard.relay.metered.ca']) {
+      iceServers.push({
+        urls: [
+          `turn:${host}:80`,
+          `turn:${host}:80?transport=tcp`,
+          `turn:${host}:443`,
+          `turn:${host}:443?transport=tcp`,
+          `turns:${host}:443`,
+          `turns:${host}:443?transport=tcp`,
+        ],
+        username: TURN_USER,
+        credential: TURN_PASSWORD,
+      });
+    }
   }
+  res.set('Cache-Control', 'no-store');
   res.json({ iceServers });
 });
 
