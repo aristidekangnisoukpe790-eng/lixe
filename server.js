@@ -10,6 +10,7 @@ const PORT = parseInt(process.env.PORT || '10000', 10);
 const REDIS_URL = process.env.REDIS_URL || '';
 const SUPABASE_URL = process.env.SUPABASE_URL || '';
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || '';   // facultatif (clé publique) ; sinon la clé service sert aux appels Auth
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '*').split(',');
 const TURN_USER = process.env.TURN_USER || '';
 const TURN_PASSWORD = process.env.TURN_PASSWORD || '';
@@ -92,7 +93,395 @@ app.use(cors({
     }
   },
 }));
-app.use(express.json());
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '50kb' }));
+
+// ======================= COMPTES / APPAREILS / SESSIONS =======================
+// ============================================================
+// Lixe - Comptes, appareils et sessions de contrôle
+//   user_id    : propriétaire du compte (Supabase Auth)
+//   device_id  : un appareil enregistré du compte
+//   session_id : une session de contrôle à distance (control_sessions)
+// Les clients ne connaissent jamais la clé Supabase : tout passe par ces routes.
+// ============================================================
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const PLATFORMS = ['android', 'windows', 'ios', 'linux', 'macos'];
+
+function createAccounts(opts) {
+  const { app, supabase, supabaseUrl, anonKey, serviceKey, clients, send } = opts;
+  const R = () => opts.redis;   // Redis peut être désactivé après le démarrage
+  const authRequired = !!supabase && process.env.REQUIRE_AUTH !== 'false';
+
+  // ---------- petits caches mémoire (jeton -> utilisateur, appareil) ----------
+  const tokenCache = new Map();   // jwt -> { user, exp }
+  const deviceCache = new Map();  // deviceId -> { dev, exp }
+  const presence = new Map();     // deviceId -> timestamp (secours si pas de Redis)
+  const TTL = 60 * 1000;
+
+  function cacheGet(map, key) {
+    const e = map.get(key);
+    if (e && e.exp > Date.now()) return e.v;
+    map.delete(key);
+    return null;
+  }
+  function cacheSet(map, key, v) {
+    if (map.size > 5000) map.clear();
+    map.set(key, { v, exp: Date.now() + TTL });
+  }
+
+  // Client Supabase jetable pour Auth : ne partage jamais de session avec le client "service role"
+  function authClient() {
+    const { createClient } = require('@supabase/supabase-js');
+    return createClient(supabaseUrl, anonKey || serviceKey, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    });
+  }
+
+  async function verifyToken(jwt) {
+    if (!supabase || typeof jwt !== 'string' || jwt.length < 20 || jwt.length > 4096) return null;
+    const hit = cacheGet(tokenCache, jwt);
+    if (hit) return hit;
+    try {
+      const { data, error } = await supabase.auth.getUser(jwt);
+      if (error || !data || !data.user) return null;
+      const user = { id: data.user.id, email: data.user.email };
+      cacheSet(tokenCache, jwt, user);
+      return user;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function getDevice(deviceId) {
+    if (!supabase || typeof deviceId !== 'string' || !/^[0-9a-f-]{36}$/i.test(deviceId)) return null;
+    const hit = cacheGet(deviceCache, deviceId);
+    if (hit) return hit;
+    const { data } = await supabase.from('devices').select('id,user_id,name,platform,revoked_at').eq('id', deviceId).maybeSingle();
+    if (data) cacheSet(deviceCache, deviceId, data);
+    return data || null;
+  }
+
+  // Vérifie jeton + appareil (appartient bien à ce compte et n'est pas révoqué).
+  // Retourne { userId, deviceId, deviceName } ou { error: code }.
+  async function authenticate(accessToken, deviceId) {
+    if (!authRequired) return { userId: null, deviceId: deviceId || null, deviceName: null };
+    const user = await verifyToken(accessToken);
+    if (!user) return { error: 'auth_required' };
+    const dev = await getDevice(deviceId);
+    if (!dev || dev.user_id !== user.id) return { error: 'device_unknown' };
+    if (dev.revoked_at) return { error: 'device_revoked' };
+    return { userId: user.id, deviceId: dev.id, deviceName: dev.name };
+  }
+
+  // ---------- journaux ----------
+  function ipOf(req) {
+    return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim().slice(0, 64);
+  }
+  async function history(userId, event, req, deviceId) {
+    if (!supabase) return;
+    try {
+      await supabase.from('login_history').insert({
+        user_id: userId || null,
+        device_id: deviceId || null,
+        event,
+        ip: req ? ipOf(req) : null,
+        user_agent: req ? String(req.headers['user-agent'] || '').slice(0, 200) : null,
+      });
+    } catch (_) {}
+  }
+
+  // ---------- présence (Redis, sinon mémoire) ----------
+  async function setPresence(deviceId, userId) {
+    if (!deviceId) return;
+    presence.set(deviceId, Date.now());
+    if (R()) {
+      try { await R().setex(`lixe:presence:${deviceId}`, 90, String(userId || '1')); } catch (_) {}
+    }
+    if (supabase) {
+      // last_seen : au plus une écriture par minute et par appareil
+      const k = `seen:${deviceId}`;
+      const last = presence.get(k) || 0;
+      if (Date.now() - last > 60000) {
+        presence.set(k, Date.now());
+        try { await supabase.from('devices').update({ last_seen: new Date().toISOString() }).eq('id', deviceId); } catch (_) {}
+      }
+    }
+  }
+  async function clearPresence(deviceId) {
+    if (!deviceId) return;
+    presence.delete(deviceId);
+    if (R()) { try { await R().del(`lixe:presence:${deviceId}`); } catch (_) {} }
+  }
+  async function isOnline(deviceId) {
+    for (const c of clients.values()) if (c.deviceId === deviceId && c.ws.readyState === 1) return true;
+    if (R()) {
+      try { return (await R().exists(`lixe:presence:${deviceId}`)) === 1; } catch (_) {}
+    }
+    return false;
+  }
+
+  // ---------- sessions de contrôle ----------
+  async function startControlSession(host, client) {
+    const row = {
+      host_device_id: host.deviceId || null,
+      controller_device_id: client.deviceId || null,
+      host_user_id: host.userId || null,
+      controller_user_id: client.userId || null,
+      status: 'active',
+    };
+    let id = null;
+    if (supabase && host.deviceId && client.deviceId) {
+      try {
+        const { data } = await supabase.from('control_sessions').insert(row).select('id').single();
+        id = data && data.id;
+      } catch (_) {}
+    }
+    if (!id) id = require('crypto').randomUUID();
+    host.controlSessionId = id;
+    client.controlSessionId = id;
+    if (R()) {
+      try { await R().setex(`lixe:control:${id}`, 7200, JSON.stringify({ host: host.deviceId, controller: client.deviceId })); } catch (_) {}
+    }
+    return id;
+  }
+  async function endControlSession(id, reason, status = 'ended') {
+    if (!id) return;
+    if (R()) { try { await R().del(`lixe:control:${id}`); } catch (_) {} }
+    if (!supabase) return;
+    try {
+      await supabase.from('control_sessions')
+        .update({ status, ended_at: new Date().toISOString(), end_reason: reason })
+        .eq('id', id).eq('status', 'active');
+    } catch (_) {}
+  }
+  async function logRejected(host, client, reason) {
+    if (!supabase || !host.deviceId || !client.deviceId) return;
+    try {
+      await supabase.from('control_sessions').insert({
+        host_device_id: host.deviceId, controller_device_id: client.deviceId,
+        host_user_id: host.userId, controller_user_id: client.userId,
+        status: 'rejected', ended_at: new Date().toISOString(), end_reason: reason || 'rejected',
+      });
+    } catch (_) {}
+  }
+
+  // ---------- limitation de débit sur /auth ----------
+  const hits = new Map();
+  function limit(max, windowMs) {
+    return (req, res, next) => {
+      const key = `${req.path}|${ipOf(req)}`;
+      const now = Date.now();
+      const h = (hits.get(key) || []).filter((t) => now - t < windowMs);
+      if (h.length >= max) return res.status(429).json({ error: 'Trop de tentatives, réessayez dans une minute.' });
+      h.push(now);
+      hits.set(key, h);
+      if (hits.size > 10000) hits.clear();
+      next();
+    };
+  }
+  setInterval(() => hits.clear(), 10 * 60 * 1000).unref();
+
+  const needSupabase = (_req, res, next) =>
+    supabase ? next() : res.status(503).json({ error: 'Comptes indisponibles (Supabase non configuré sur le serveur).' });
+
+  async function requireUser(req, res, next) {
+    const h = String(req.headers.authorization || '');
+    const user = await verifyToken(h.startsWith('Bearer ') ? h.slice(7) : '');
+    if (!user) return res.status(401).json({ error: 'Session expirée, reconnectez-vous.', code: 'auth_required' });
+    req.user = user;
+    next();
+  }
+
+  function sessionPayload(s, user) {
+    return {
+      access_token: s.access_token,
+      refresh_token: s.refresh_token,
+      expires_at: s.expires_at,
+      user: { id: user.id, email: user.email, name: (user.user_metadata && user.user_metadata.display_name) || null },
+    };
+  }
+
+  function authMessage(error) {
+    const m = String((error && error.message) || '').toLowerCase();
+    if (m.includes('invalid login')) return 'E-mail ou mot de passe incorrect.';
+    if (m.includes('email not confirmed')) return "Adresse e-mail non confirmée : ouvrez le lien reçu par e-mail.";
+    if (m.includes('already registered') || m.includes('already been registered')) return 'Un compte existe déjà avec cet e-mail.';
+    if (m.includes('rate limit')) return "Trop de demandes d'e-mail, réessayez plus tard.";
+    if (m.includes('password')) return 'Mot de passe refusé (8 caractères minimum).';
+    return 'Opération impossible pour le moment.';
+  }
+
+  // ======================= ROUTES : COMPTE =======================
+  app.post('/auth/signup', limit(5, 60000), needSupabase, async (req, res) => {
+    const email = String((req.body || {}).email || '').trim().toLowerCase();
+    const password = String((req.body || {}).password || '');
+    const name = String((req.body || {}).name || '').trim().slice(0, 60);
+    if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Adresse e-mail invalide.' });
+    if (password.length < 8 || password.length > 128) return res.status(400).json({ error: 'Le mot de passe doit contenir au moins 8 caractères.' });
+    const { data, error } = await authClient().auth.signUp({
+      email, password, options: { data: { display_name: name || email.split('@')[0] } },
+    });
+    if (error) return res.status(400).json({ error: authMessage(error) });
+    const user = data.user;
+    if (user) await history(user.id, 'signup', req);
+    // Si la confirmation d'e-mail est activée dans Supabase, aucune session n'est renvoyée
+    if (!data.session) return res.json({ needs_confirmation: true });
+    res.json(sessionPayload(data.session, data.user));
+  });
+
+  app.post('/auth/login', limit(10, 60000), needSupabase, async (req, res) => {
+    const email = String((req.body || {}).email || '').trim().toLowerCase();
+    const password = String((req.body || {}).password || '');
+    if (!EMAIL_RE.test(email) || !password) return res.status(400).json({ error: 'E-mail et mot de passe requis.' });
+    const { data, error } = await authClient().auth.signInWithPassword({ email, password });
+    if (error || !data.session) {
+      await history(null, 'login_failed', req);
+      return res.status(401).json({ error: authMessage(error), code: String((error && error.message) || '').toLowerCase().includes('confirmed') ? 'email_not_confirmed' : 'invalid' });
+    }
+    await history(data.user.id, 'login', req);
+    res.json(sessionPayload(data.session, data.user));
+  });
+
+  app.post('/auth/refresh', limit(60, 60000), needSupabase, async (req, res) => {
+    const rt = String((req.body || {}).refresh_token || '');
+    if (rt.length < 8) return res.status(400).json({ error: 'Jeton manquant.' });
+    const { data, error } = await authClient().auth.refreshSession({ refresh_token: rt });
+    if (error || !data.session) return res.status(401).json({ error: 'Session expirée, reconnectez-vous.', code: 'auth_required' });
+    res.json(sessionPayload(data.session, data.user));
+  });
+
+  app.post('/auth/reset', limit(3, 60000), needSupabase, async (req, res) => {
+    const email = String((req.body || {}).email || '').trim().toLowerCase();
+    if (EMAIL_RE.test(email)) {
+      try { await authClient().auth.resetPasswordForEmail(email); } catch (_) {}
+    }
+    // Même réponse que le compte existe ou non (pas de fuite d'information)
+    res.json({ ok: true });
+  });
+
+  // Déconnexion du COMPTE : l'appareil reste enregistré, les sessions de contrôle en cours sont fermées
+  app.post('/auth/logout', needSupabase, requireUser, async (req, res) => {
+    const deviceId = String((req.body || {}).device_id || '');
+    await history(req.user.id, 'logout', req, deviceId || null);
+    for (const [sid, c] of [...clients.entries()]) {
+      if (c.userId === req.user.id && (!deviceId || c.deviceId === deviceId)) {
+        send(c.ws, { type: 'error', code: 'auth_required', message: 'Compte déconnecté.' });
+        try { c.ws.close(); } catch (_) {}
+      }
+    }
+    for (const [t, e] of [...tokenCache.entries()]) if (e.v && e.v.id === req.user.id) tokenCache.delete(t);
+    res.json({ ok: true });
+  });
+
+  app.get('/me', needSupabase, requireUser, async (req, res) => {
+    const [{ data: profile }, { data: sub }] = await Promise.all([
+      supabase.from('profiles').select('id,email,display_name,created_at').eq('id', req.user.id).maybeSingle(),
+      supabase.from('subscriptions').select('plan,status,max_devices,current_period_end').eq('user_id', req.user.id).maybeSingle(),
+    ]);
+    res.json({ profile, subscription: sub });
+  });
+
+  // Suppression du COMPTE et de toutes ses données (confirmation par mot de passe)
+  app.delete('/me', limit(3, 60000), needSupabase, requireUser, async (req, res) => {
+    const password = String((req.body || {}).password || '');
+    const { error } = await authClient().auth.signInWithPassword({ email: req.user.email, password });
+    if (error) return res.status(403).json({ error: 'Mot de passe incorrect.' });
+    for (const c of [...clients.values()]) {
+      if (c.userId === req.user.id) { send(c.ws, { type: 'error', code: 'auth_required', message: 'Compte supprimé.' }); try { c.ws.close(); } catch (_) {} }
+    }
+    const { error: delErr } = await supabase.auth.admin.deleteUser(req.user.id);   // cascade : profil, appareils, historique
+    if (delErr) return res.status(500).json({ error: 'Suppression impossible pour le moment.' });
+    tokenCache.clear(); deviceCache.clear();
+    res.json({ ok: true });
+  });
+
+  // ======================= ROUTES : APPAREILS =======================
+  // Enregistre (ou retrouve) l'appareil courant dans le compte.
+  app.post('/devices', limit(30, 60000), needSupabase, requireUser, async (req, res) => {
+    const b = req.body || {};
+    const name = String(b.name || '').trim().slice(0, 60) || 'Appareil';
+    const platform = PLATFORMS.includes(b.platform) ? b.platform : null;
+    const appVersion = String(b.app_version || '').slice(0, 20) || null;
+    const wanted = String(b.device_id || '');
+
+    if (wanted) {
+      const dev = await getDevice(wanted);
+      if (dev && dev.user_id === req.user.id) {
+        if (dev.revoked_at) return res.status(403).json({ error: 'Cet appareil a été retiré de votre compte.', code: 'device_revoked' });
+        await supabase.from('devices').update({ name, platform, app_version: appVersion, last_seen: new Date().toISOString() }).eq('id', wanted);
+        deviceCache.delete(wanted);
+        return res.json({ device_id: wanted, name });
+      }
+      // identifiant inconnu ou d'un autre compte : on en crée un nouveau (jamais de reprise d'un appareil tiers)
+    }
+
+    const { data: sub } = await supabase.from('subscriptions').select('max_devices').eq('user_id', req.user.id).maybeSingle();
+    const max = (sub && sub.max_devices) || 5;
+    const { data: mine } = await supabase.from('devices').select('id').eq('user_id', req.user.id).is('revoked_at', null);
+    if ((mine || []).length >= max) {
+      return res.status(403).json({ error: `Limite de ${max} appareils atteinte : retirez un appareil pour en ajouter un autre.`, code: 'device_limit' });
+    }
+    const { data, error } = await supabase.from('devices')
+      .insert({ user_id: req.user.id, name, platform, app_version: appVersion }).select('id').single();
+    if (error || !data) return res.status(500).json({ error: "Enregistrement de l'appareil impossible." });
+    await history(req.user.id, 'device_added', req, data.id);
+    res.json({ device_id: data.id, name });
+  });
+
+  app.get('/devices', needSupabase, requireUser, async (req, res) => {
+    const { data } = await supabase.from('devices')
+      .select('id,name,platform,created_at,last_seen').eq('user_id', req.user.id).is('revoked_at', null).order('created_at', { ascending: true });
+    const list = [];
+    for (const d of data || []) list.push({ ...d, online: await isOnline(d.id) });
+    res.json({ devices: list });
+  });
+
+  app.patch('/devices/:id', needSupabase, requireUser, async (req, res) => {
+    const name = String((req.body || {}).name || '').trim().slice(0, 60);
+    if (!name) return res.status(400).json({ error: 'Nom requis.' });
+    const { data } = await supabase.from('devices').update({ name }).eq('id', req.params.id).eq('user_id', req.user.id).is('revoked_at', null).select('id');
+    deviceCache.delete(req.params.id);
+    res.json({ ok: !!(data && data.length) });
+  });
+
+  // Retire UN appareil (téléphone perdu...) sans toucher au compte ni aux autres appareils
+  app.delete('/devices/:id', needSupabase, requireUser, async (req, res) => {
+    const id = req.params.id;
+    const dev = await getDevice(id);
+    if (!dev || dev.user_id !== req.user.id) return res.status(404).json({ error: 'Appareil introuvable.' });
+    await supabase.from('devices').update({ revoked_at: new Date().toISOString() }).eq('id', id).eq('user_id', req.user.id);
+    deviceCache.delete(id);
+    await history(req.user.id, 'device_revoked', req, id);
+    // Coupe immédiatement ses liaisons en cours
+    for (const c of [...clients.values()]) {
+      if (c.deviceId === id) {
+        send(c.ws, { type: 'error', code: 'device_revoked', message: 'Cet appareil a été retiré du compte.' });
+        try { c.ws.close(); } catch (_) {}
+      }
+    }
+    await clearPresence(id);
+    res.json({ ok: true });
+  });
+
+  // ======================= ROUTES : SESSIONS =======================
+  app.get('/sessions', needSupabase, requireUser, async (req, res) => {
+    const uid = req.user.id;
+    const { data } = await supabase.from('control_sessions')
+      .select('id,host_device_id,controller_device_id,status,started_at,ended_at,end_reason,host_user_id,controller_user_id')
+      .or(`host_user_id.eq.${uid},controller_user_id.eq.${uid}`).order('started_at', { ascending: false }).limit(50);
+    res.json({ sessions: data || [] });
+  });
+
+  return {
+    authRequired, authenticate, verifyToken, setPresence, clearPresence,
+    startControlSession, endControlSession, logRejected, history,
+  };
+}
+
+const accounts = createAccounts({
+  app, supabase, supabaseUrl: SUPABASE_URL, anonKey: SUPABASE_ANON_KEY, serviceKey: SUPABASE_KEY,
+  get redis() { return redis; }, clients, send,
+});
 
 app.get('/', (_req, res) => {
   res.json({
@@ -102,6 +491,7 @@ app.get('/', (_req, res) => {
     features: {
       redis: !!redis,
       supabase: !!supabase,
+      accounts: accounts.authRequired,
       turn: !!(TURN_USER && TURN_PASSWORD) ? 'server-config (/ice-config)' : 'not configured',
     },
     time: new Date().toISOString(),
@@ -189,6 +579,8 @@ wss.on('connection', (ws, req) => {
           if (!sessionId || role !== 'host' || !passwordHash) {
             return send(ws, { type: 'error', message: 'Paramètres register invalides' });
           }
+          const who = await accounts.authenticate(msg.accessToken, msg.deviceId);
+          if (who.error) return denyAuth(ws, who.error);
 
           // Reconnexion : seul le même hôte (même mot de passe) peut remplacer
           const old = clients.get(sessionId);
@@ -206,7 +598,11 @@ wss.on('connection', (ws, req) => {
             role: 'host',
             passwordHash,
             connectedAt: Date.now(),
+            userId: who.userId,
+            deviceId: who.deviceId,
+            deviceName: who.deviceName,
           });
+          accounts.setPresence(who.deviceId, who.userId);
 
           await setSessionInRedis(sessionId, {
             role: 'host',
@@ -226,6 +622,9 @@ wss.on('connection', (ws, req) => {
           if (!targetId || !passwordHash || !from) {
             return send(ws, { type: 'error', message: 'Paramètres connect invalides' });
           }
+
+          const who = await accounts.authenticate(msg.accessToken, msg.deviceId);
+          if (who.error) return denyAuth(ws, who.error);
 
           const host = clients.get(targetId);
           if (!host || host.role !== 'host') {
@@ -252,7 +651,11 @@ wss.on('connection', (ws, req) => {
             connectedAt: Date.now(),
             remoteSessionId: targetId,
             passwordHash,
+            userId: who.userId,
+            deviceId: who.deviceId,
+            deviceName: who.deviceName,
           });
+          accounts.setPresence(who.deviceId, who.userId);
 
           // Le host affichera le dialogue de consentement
           send(host.ws, {
@@ -261,6 +664,7 @@ wss.on('connection', (ws, req) => {
             sessionId: targetId,
             passwordHash,
             device: typeof device === 'string' ? device.slice(0, 64) : undefined,
+            fromDeviceName: who.deviceName || undefined,   // nom de l'appareil contrôleur, vérifié par le serveur
           });
 
           send(ws, { type: 'connecting', to: targetId });
@@ -287,7 +691,9 @@ wss.on('connection', (ws, req) => {
           // L'hôte a accepté : le client peut envoyer son offre
           const peers = pairedPeers(ws, currentSessionId, msg.to);
           if (peers && peers.sender.role === 'host') {
-            send(peers.target.ws, { type: 'accepted', from: currentSessionId });
+            const csid = await accounts.startControlSession(peers.sender, peers.target);
+            send(peers.target.ws, { type: 'accepted', from: currentSessionId, controlSessionId: csid });
+            send(ws, { type: 'session_started', controlSessionId: csid });
           }
           break;
         }
@@ -302,6 +708,7 @@ wss.on('connection', (ws, req) => {
               from: currentSessionId,
             });
             await logConnection(msg.sessionId || currentSessionId || '', targetId, 'reject');
+            await accounts.logRejected(peers.sender, peers.target, msg.reason);
           }
           break;
         }
@@ -312,6 +719,8 @@ wss.on('connection', (ws, req) => {
         }
 
         case 'ping': {
+          const me = clients.get(currentSessionId);
+          if (me && me.deviceId) accounts.setPresence(me.deviceId, me.userId);
           send(ws, { type: 'pong', sessionId: currentSessionId });
           break;
         }
@@ -333,6 +742,15 @@ wss.on('connection', (ws, req) => {
   ws.on('error', (err) => console.error('[WS] error', err.message));
 });
 
+function denyAuth(ws, code) {
+  const messages = {
+    auth_required: 'Connexion au compte requise.',
+    device_unknown: "Cet appareil n'est pas enregistré dans votre compte.",
+    device_revoked: 'Cet appareil a été retiré de votre compte.',
+  };
+  send(ws, { type: 'error', code, message: messages[code] || 'Accès refusé.' });
+}
+
 function pairedPeers(ws, fromId, toId) {
   const sender = clients.get(fromId);
   const target = clients.get(toId);
@@ -350,9 +768,17 @@ async function cleanupClient(sessionId, ws) {
 
   clients.delete(sessionId);
   await deleteSessionFromRedis(sessionId);
+  if (client.deviceId && ![...clients.values()].some((c) => c.deviceId === client.deviceId)) {
+    await accounts.clearPresence(client.deviceId);
+  }
+  // La session de contrôle se termine ; les appareils restent enregistrés dans le compte
+  if (client.controlSessionId) {
+    await accounts.endControlSession(client.controlSessionId, client.role === 'host' ? 'host_left' : 'controller_left');
+  }
 
   if (client.role === 'client' && client.remoteSessionId) {
     const host = clients.get(client.remoteSessionId);
+    if (host && host.controlSessionId === client.controlSessionId) host.controlSessionId = null;
     if (host) send(host.ws, { type: 'peer_disconnected', from: sessionId });
     await logConnection(client.remoteSessionId, sessionId, 'disconnect');
   } else if (client.role === 'host') {
