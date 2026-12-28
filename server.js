@@ -282,7 +282,7 @@ function createAccounts(opts) {
   setInterval(() => hits.clear(), 10 * 60 * 1000).unref();
 
   const needSupabase = (_req, res, next) =>
-    supabase ? next() : res.status(503).json({ error: 'Comptes indisponibles (Supabase non configuré sur le serveur).' });
+    supabase ? next() : res.status(503).json({ error: 'Service momentanément indisponible, réessayez plus tard.' });
 
   async function requireUser(req, res, next) {
     const h = String(req.headers.authorization || '');
@@ -318,14 +318,14 @@ function createAccounts(opts) {
     const name = String((req.body || {}).name || '').trim().slice(0, 60);
     if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Adresse e-mail invalide.' });
     if (password.length < 8 || password.length > 128) return res.status(400).json({ error: 'Le mot de passe doit contenir au moins 8 caractères.' });
-    const { data, error } = await authClient().auth.signUp({
-      email, password, options: { data: { display_name: name || email.split('@')[0] } },
+    // Compte créé directement comme confirmé : aucun lien à ouvrir, aucun e-mail envoyé
+    const { data: created, error } = await supabase.auth.admin.createUser({
+      email, password, email_confirm: true, user_metadata: { display_name: name || email.split('@')[0] },
     });
     if (error) return res.status(400).json({ error: authMessage(error) });
-    const user = data.user;
-    if (user) await history(user.id, 'signup', req);
-    // Si la confirmation d'e-mail est activée dans Supabase, aucune session n'est renvoyée
-    if (!data.session) return res.json({ needs_confirmation: true });
+    await history(created.user.id, 'signup', req);
+    const { data, error: loginErr } = await authClient().auth.signInWithPassword({ email, password });
+    if (loginErr || !data.session) return res.status(500).json({ error: 'Compte créé, connectez-vous.' });
     res.json(sessionPayload(data.session, data.user));
   });
 
@@ -333,7 +333,19 @@ function createAccounts(opts) {
     const email = String((req.body || {}).email || '').trim().toLowerCase();
     const password = String((req.body || {}).password || '');
     if (!EMAIL_RE.test(email) || !password) return res.status(400).json({ error: 'E-mail et mot de passe requis.' });
-    const { data, error } = await authClient().auth.signInWithPassword({ email, password });
+    let { data, error } = await authClient().auth.signInWithPassword({ email, password });
+    if (error && String(error.message || '').toLowerCase().includes('not confirmed')) {
+      // Compte créé avant la suppression de la confirmation par e-mail : on le valide automatiquement
+      try {
+        for (let page = 1; page <= 5; page++) {
+          const { data: list } = await supabase.auth.admin.listUsers({ page, perPage: 1000 });
+          const u = ((list && list.users) || []).find((x) => String(x.email || '').toLowerCase() === email);
+          if (u) { await supabase.auth.admin.updateUserById(u.id, { email_confirm: true }); break; }
+          if (!list || !list.users || list.users.length < 1000) break;
+        }
+        ({ data, error } = await authClient().auth.signInWithPassword({ email, password }));
+      } catch (_) {}
+    }
     if (error || !data.session) {
       await history(null, 'login_failed', req);
       return res.status(401).json({ error: authMessage(error), code: String((error && error.message) || '').toLowerCase().includes('confirmed') ? 'email_not_confirmed' : 'invalid' });
