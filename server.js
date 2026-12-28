@@ -433,9 +433,15 @@ function createAccounts(opts) {
     if ((mine || []).length >= max) {
       return res.status(403).json({ error: `Limite de ${max} appareils atteinte : retirez un appareil pour en ajouter un autre.`, code: 'device_limit' });
     }
+    // Filet de sécurité : le profil et l'abonnement doivent exister (créés normalement par le déclencheur SQL)
+    await supabase.from('profiles').upsert({ id: req.user.id, email: req.user.email }, { onConflict: 'id', ignoreDuplicates: true });
+    await supabase.from('subscriptions').upsert({ user_id: req.user.id }, { onConflict: 'user_id', ignoreDuplicates: true });
     const { data, error } = await supabase.from('devices')
       .insert({ user_id: req.user.id, name, platform, app_version: appVersion }).select('id').single();
-    if (error || !data) return res.status(500).json({ error: "Enregistrement de l'appareil impossible." });
+    if (error || !data) {
+      console.error('[devices] insert impossible :', error && (error.message || error.code || JSON.stringify(error)));
+      return res.status(500).json({ error: "Enregistrement de l'appareil impossible." });
+    }
     await history(req.user.id, 'device_added', req, data.id);
     res.json({ device_id: data.id, name });
   });
